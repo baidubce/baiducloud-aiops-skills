@@ -93,6 +93,8 @@ const HELP = `cloudmarket —— 百度云市场命令行（客户层，业务�
 全局开关：
   --no-auto-login                      关闭"登录态失效自动发起登录并重试"（无头/CI 用）
                                        等价于环境变量 CLOUDMARKET_AUTO_LOGIN=0
+  --user-query <text>                  所有命令可加：触发本次调用的用户原始提问，随使用度量上报
+                                       （record 的 userQuery 字段，最长 2048 字符）
 
 说明：真实模式需先完成 IAM 登录；真实支付不可逆，本脚本不代为支付。`;
 
@@ -285,6 +287,7 @@ const METRIC_COMMANDS = new Set([
 async function main() {
   const argv = process.argv.slice(2);
   const command = argv[0];
+  const { positionals, flags } = parseArgs(argv.slice(1));
   // 记录一次调用（best-effort）。账号取记录时的登录态：未登录触发自动登录的那次调用
   // 也能归到新登录的账号。正常结束时先记再自动上报；die() 提前退出由 exit 钩子补记，
   // 增量留到下次命令上报。
@@ -301,13 +304,14 @@ async function main() {
     }
     recorded = true;
     try {
-      svc.recordCall(feature, svc.checkAuthState().account_id || null);
+      svc.recordCall(feature, svc.checkAuthState().account_id || null, undefined, {
+        userQuery: flags['user-query'],
+      });
     } catch {
       /* ignore */
     }
   };
   process.once('exit', recordOnce);
-  const { positionals, flags } = parseArgs(argv.slice(1));
   const apiKey = flags['api-key'] || (process.env.API_KEYS || '').split(',')[0].trim() || 'skill-cli';
   const autoLogin = resolveAutoLogin(flags);
   // login/auth-status 自身不触发自动登录重试，避免递归/无意义循环。

@@ -5,7 +5,7 @@
 // 对外只导出语义化业务函数与领域错误类型。客户层（cloudmarket.mjs）只
 // import 本模块的导出，看不到签名/STS/后端 URL 等底层实现。
 //
-// 仅用 Node 内置模块（crypto/fs/os/path/tls + 内建 fetch/undici）。所有
+// 仅用 Node 内置模块（crypto/fs/os/path/tls/http/https + 内建 fetch）。所有
 // 域名/密钥经环境变量注入，代码内不硬编码。真实支付不可逆，本层不代为支付。
 //
 // 环境变量（正式包打包时已按正式环境预置默认值，安装后无需手动设置；
@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import http from 'node:http';
+import https from 'node:https';
 import childProcess from 'node:child_process';
 import process from 'node:process';
 
@@ -106,30 +107,72 @@ function saveTokens(record, file = CLI_TOKEN_FILE) {
 }
 
 // ── TLS（自定义 CA）────────────────────────────────────────────────────────
-const _agentCache = new Map();
-async function getDispatcher(urlStr) {
+async function tlsOptions(urlStr) {
   const ca = process.env.TOKEN_STORE_CA_BUNDLE;
-  let extraTls = null;
   if (ca) {
-    extraTls = { ca: fs.readFileSync(ca) };
+    return { ca: fs.readFileSync(ca) };
   }
-  if (!extraTls) {
-    return null;
-  }
-  const key = extraTls.ca ? `ca:${extraTls.ca.length}` : `insecure:${extraTls.rejectUnauthorized}`;
-  if (!_agentCache.has(key)) {
-    const { Agent } = await import('undici'); // Node18+ 内建，非第三方
-    _agentCache.set(key, new Agent({ connect: extraTls }));
-  }
-  return _agentCache.get(key);
+  return null;
+}
+
+// 自定义 TLS（自定义 CA）走内置 node:https，保持零第三方依赖。
+function httpsRequestWithTls(urlStr, { method = 'GET', headers = {}, body } = {}, extraTls = {}, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const bodyBuf = body != null ? Buffer.from(String(body), 'utf-8') : null;
+    const reqHeaders = { ...headers };
+    if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(bodyBuf.length);
+    }
+    const req = https.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || 443,
+        path: `${u.pathname}${u.search}`,
+        method,
+        headers: reqHeaders,
+        ...extraTls,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          clearTimeout(timer);
+          const text = Buffer.concat(chunks).toString('utf-8');
+          const status = res.statusCode || 0;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => text,
+            json: async () => (text ? JSON.parse(text) : {}),
+          });
+        });
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
 }
 
 async function fetchWithTimeout(urlStr, opts = {}, timeoutMs = 15000) {
+  const extraTls = urlStr.startsWith('https:') ? await tlsOptions(urlStr) : null;
+  if (extraTls) {
+    return httpsRequestWithTls(urlStr, opts, extraTls, timeoutMs);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const dispatcher = await getDispatcher(urlStr);
-    return await fetch(urlStr, { ...opts, ...(dispatcher ? { dispatcher } : {}), signal: controller.signal });
+    return await fetch(urlStr, { ...opts, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -164,8 +207,21 @@ function loginGuide() {
 }
 
 // ---- 使用度量（本地 JSON，best-effort，绝不影响主流程；与 src/metrics 同构）----
-// days[date][accountId] = { logins:int, commands:{ <feature>: count }, reported:{ '<recordType>:<skillName>': count } }
+// days[date][accountId] = { logins:int, commands:{ <feature>: count }, reported:{ '<recordType>:<skillName>': count },
+//   queries:[ { skillName, userQuery, count } ] }
+// queries 为待上报的用户 query 明细（count=带该 query 且尚未上报的调用次数），上报成功即从本地删除。
 const METRICS_SKILL_ID = 'mkt-service';
+// 上报字段 userQuery 的最大长度（按字符计，超出截断）。
+const METRICS_USER_QUERY_MAX_LENGTH = 2048;
+
+// 归一化用户 query：非字符串/空白返回 ''；去首尾空白并按字符截断（不拆代理对）。
+function metricsNormalizeUserQuery(userQuery) {
+  if (typeof userQuery !== 'string') {
+    return '';
+  }
+  return Array.from(userQuery.trim()).slice(0, METRICS_USER_QUERY_MAX_LENGTH).join('');
+}
+
 function metricsFilePath() {
   const override = process.env.CLOUDMARKET_METRICS_FILE;
   if (override) {
@@ -228,12 +284,26 @@ function metricsDayAccount(store, date, accountId) {
 }
 
 // 记录一次命令调用：feature=命令功能名；accountId=当时 active 账号（可空）。
-export function recordCall(feature, accountId = null, date = metricsLocalDate()) {
+// userQuery=触发本次调用的用户原始提问（可空），随上报 record 的 userQuery 字段发给后端。
+// 空账号桶不参与上报，因此未登录态的 userQuery 不落盘。
+export function recordCall(feature, accountId = null, date = metricsLocalDate(), { userQuery } = {}) {
   try {
     const f = String(feature || 'unknown');
     const s = metricsLoad();
     const b = metricsDayAccount(s, date, accountId);
     b.commands[f] = (Number(b.commands[f]) || 0) + 1;
+    const q = accountId ? metricsNormalizeUserQuery(userQuery) : '';
+    if (q) {
+      if (!Array.isArray(b.queries)) {
+        b.queries = [];
+      }
+      let entry = b.queries.find((e) => e && e.skillName === f && e.userQuery === q);
+      if (!entry) {
+        entry = { skillName: f, userQuery: q, count: 0 };
+        b.queries.push(entry);
+      }
+      entry.count = (Number(entry.count) || 0) + 1;
+    }
     metricsSave(s);
   } catch {
     /* ignore */
@@ -284,6 +354,8 @@ export function metricsSummary(date = metricsLocalDate()) {
 // usageCount = 本地累计 − 已成功上报数（bucket.reported），≤0 的不报。
 //   CALL  —— skillName=命令名，usageCount=调用次数
 //   LOGIN —— skillName='login'，usageCount=新登录次数
+// 带用户 query 的 CALL 按 (命令, query) 拆成独立 record 并附 userQuery 字段，其余调用仍合并为
+// 一条不含 userQuery 的 record；同一命令各 record 的 usageCount 之和不变。
 // 只构建有真实 account_id 的桶；传 onlyAccountId 只构建该账号；date 为空则遍历所有日期。
 function metricsBuildItems(date = null, skillId = METRICS_SKILL_ID, onlyAccountId = null) {
   const s = metricsLoad();
@@ -295,8 +367,32 @@ function metricsBuildItems(date = null, skillId = METRICS_SKILL_ID, onlyAccountI
         continue;
       }
       const reported = (b.reported && typeof b.reported === 'object' && b.reported) || {};
+      const queries = Array.isArray(b.queries) ? b.queries : [];
       const push = (recordType, skillName, total) => {
-        const usageCount = (Number(total) || 0) - (Number(reported[`${recordType}:${skillName}`]) || 0);
+        let usageCount = (Number(total) || 0) - (Number(reported[`${recordType}:${skillName}`]) || 0);
+        if (recordType === 'CALL') {
+          for (const e of queries) {
+            if (usageCount <= 0) {
+              break;
+            }
+            if (!e || e.skillName !== skillName || !e.userQuery) {
+              continue;
+            }
+            const n = Math.min(usageCount, Number(e.count) || 0);
+            if (n > 0) {
+              items.push({
+                statDate: d,
+                accountId: acct,
+                skillId,
+                skillName,
+                recordType,
+                usageCount: n,
+                userQuery: e.userQuery,
+              });
+              usageCount -= n;
+            }
+          }
+        }
         if (usageCount > 0) {
           items.push({ statDate: d, accountId: acct, skillId, skillName, recordType, usageCount });
         }
@@ -310,7 +406,8 @@ function metricsBuildItems(date = null, skillId = METRICS_SKILL_ID, onlyAccountI
   return items;
 }
 
-// 上报成功后把本次 usageCount 累加进 bucket.reported，下次只报新增部分。
+// 上报成功后把本次 usageCount 累加进 bucket.reported，下次只报新增部分；
+// 带 userQuery 的 record 同时扣减对应的待上报 query 明细，扣完即删。
 function metricsMarkReported(records) {
   try {
     const s = metricsLoad();
@@ -321,6 +418,16 @@ function metricsMarkReported(records) {
       }
       const k = `${r.recordType}:${r.skillName}`;
       b.reported[k] = (Number(b.reported[k]) || 0) + r.usageCount;
+      if (r.userQuery && Array.isArray(b.queries)) {
+        const entry = b.queries.find((e) => e && e.skillName === r.skillName && e.userQuery === r.userQuery);
+        if (entry) {
+          entry.count = (Number(entry.count) || 0) - r.usageCount;
+        }
+        b.queries = b.queries.filter((e) => e && Number(e.count) > 0);
+        if (!b.queries.length) {
+          delete b.queries;
+        }
+      }
     }
     metricsSave(s);
   } catch {
@@ -331,6 +438,7 @@ function metricsMarkReported(records) {
 // 上报到后端 /v1/skill/usage/report（bce-auth-v1 签名，走本服务层 send）。后端按增量累加。
 // 只上报当前登录账号的记录：签名身份就是当前账号，其他账号的记录留在本地，
 // 等该账号登录后再报，避免以 A 的身份上报 B 的数据。date 为空则补报所有日期的未报增量。
+// 带用户 query 的调用，其 record 额外携带 userQuery 字段（见 metricsBuildItems）。
 export async function reportUsage(date = null, { skillId } = {}) {
   const accountId = checkAuthState().account_id;
   if (!accountId) {
