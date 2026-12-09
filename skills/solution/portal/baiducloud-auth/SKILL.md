@@ -23,6 +23,18 @@ bce auth refresh                    # renew temporary credentials
 For the exact flag set of any subcommand, consult `bce auth <subcommand>
 --help` rather than assuming it here.
 
+Before running any `bce auth login`, check whether commands run inside the Secure
+Workspace (安全工作区) of 百度搭子 DuMate, where the login authorization can fail:
+
+```bash
+[ -n "${OPENCODE_SANDBOX_MODE:-}" ] && echo SANDBOX || echo NO_SANDBOX
+```
+
+On `SANDBOX`, do not start the login. Tell the user the Secure Workspace is on and
+ask them to turn it off (bottom-left 设置 → 安全 → 安全工作区), restart DuMate, and
+ask again. The user changes it in the UI; never modify DuMate settings yourself.
+On `NO_SANDBOX`, continue.
+
 Credentials are written to the profile selected with `--profile` (the current
 profile when omitted); profile names are not fixed. An existing AK/SK profile is
 not modified. A successful login switches the current profile to the OAuth
@@ -66,6 +78,11 @@ on what it reports:
 - credentials expired → run `bce auth login` again. The CLI renews temporary
   credentials automatically (`bce auth refresh`); if renewal does not produce
   valid credentials, sign in again.
+- `bce auth login` fails on 百度搭子 DuMate (`gateway.mjs host` in the
+  `baiducloud-gateway` Skill reports `dumate: true`) even though the check above
+  printed `NO_SANDBOX` → ask the user to confirm the Secure Workspace (安全工作区)
+  is off (bottom-left 设置 → 安全 → 安全工作区; a change needs a DuMate restart),
+  then continue with the items below.
 - browser callback times out → raise `--callback-timeout`, or switch to
   `bce auth login --no-browser`.
 - SSH, container, or other headless environment → use
