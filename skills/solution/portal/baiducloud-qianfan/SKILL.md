@@ -151,9 +151,9 @@ README's platform matrix):
    - A `qianfan` runs and its banner is the official CLI: it is installed. Skip
      onboarding and go straight to the task.
 
-2. **Install the official npm package, then confirm.** If the official package
-   is missing, direct the user to the official
-   [qianfan-cli repository](https://github.com/baidubce/qianfan-cli). Install it
+2. **Install the official npm package, then confirm.** Run the *Secure Workspace
+   check* below first. If the official package is missing, direct the user to the
+   official [qianfan-cli repository](https://github.com/baidubce/qianfan-cli). Install it
    only as the official npm package (`npm install -g <official-package-from-README>`)
    — never a downloaded binary, a system package manager, or an unverified
    `qianfan` already on PATH. Take the exact package name, install command, and
@@ -163,6 +163,22 @@ README's platform matrix):
    an untrusted binary and never ask for credentials in chat. In offline
    environments the repository documents `QIANFAN_SKIP_POSTINSTALL=1` to skip
    the platform binary download.
+
+   **Secure Workspace check (before any install or upgrade).** Check whether
+   commands run inside the Secure Workspace (安全工作区) of 百度搭子 DuMate, where
+   the install can fail:
+
+   ```bash
+   [ -n "${OPENCODE_SANDBOX_MODE:-}" ] && echo SANDBOX || echo NO_SANDBOX
+   ```
+
+   On `SANDBOX`, do not install or upgrade. Tell the user the Secure Workspace is
+   on and ask them to turn it off (bottom-left 设置 → 安全 → 安全工作区), restart
+   DuMate, and ask again. The user changes it in the UI; never modify DuMate
+   settings yourself. On `NO_SANDBOX`, continue. If the install or upgrade then
+   fails on DuMate (`gateway.mjs host` in the `baiducloud-gateway` Skill reports
+   `dumate: true`), ask the user to confirm that setting is off (a change needs a
+   DuMate restart) before trying other fixes.
 
    **Upgrading an installed CLI.** The `baiducloud-gateway` preflight reports a
    newer release as `cli_update` (`available`, `current`, `latest`,
